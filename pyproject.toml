@@ -6,9 +6,9 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "grpcio>=1.70.0",
-    "protobuf>=6.30.1",
+    "protobuf>=6.33.5,<7",
     "rustworkx>=0.16.0",
-    "qiskit~=1.3.2",
+    "qiskit>=1.4.2,<2.0",
     "qulacs>=0.6.11",
     "networkx>=3.4.2",
     "matplotlib>=3.8.0",
