@@ -1,4 +1,6 @@
 import logging
+import math
+import time
 
 import numpy as np
 from opentelemetry import trace
@@ -15,6 +17,11 @@ from device_gateway.plugins.qubex.compiler import QubexCompiler
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
+
+
+def _fmt(value: float | None, spec: str) -> str:
+    """Format an optional float for human-readable log messages."""
+    return "None" if value is None else format(value, spec)
 
 
 class QubexBackend(BaseBackend):
@@ -47,6 +54,39 @@ class QubexBackend(BaseBackend):
             token = plugin_config["quelware_client_token"]
             controller.set_quelware_pat_provider(lambda: token)
         self._compiler = QubexCompiler(self)
+        # NOTE: never log quelware_client_token here.
+        num_qubits = len(self.physical_ids)
+        logger.info(
+            f"Qubex backend configured: chip_id={chip_id} "
+            f"configuration_mode={configuration_mode} "
+            f"shot_interval_ns={shot_interval} num_qubits={num_qubits}",
+            extra={
+                "chip_id": chip_id,
+                "configuration_mode": configuration_mode,
+                "shot_interval_ns": shot_interval,
+                "num_qubits": num_qubits,
+            },
+        )
+
+    def _get_pulse_duration_ns(self, circuit: PulseSchedule) -> float | None:
+        """Return the pulse schedule duration in ns, or None if unavailable."""
+        duration = getattr(circuit, "duration", None)
+        if (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and math.isfinite(duration)
+        ):
+            return float(duration)
+        return None
+
+    def _estimate_execution_time_sec(
+        self, pulse_duration_ns: float, shots: int
+    ) -> float:
+        """Estimate the on-device execution time in seconds.
+
+        Each shot takes the pulse duration plus the configured shot interval.
+        """
+        return (pulse_duration_ns + float(self._shot_interval)) * shots * 1e-9
 
     @property
     def physical_map(self):
@@ -128,37 +168,124 @@ class QubexBackend(BaseBackend):
         Execute the compiled circuit for a specified number of shots.
         The compiled_circuit is produced by the PulseSchedule class.
         """
-        logger.info(f"Executing quantum circuit with {shots} shots")
-        return self._experiment.measure(
+        shot_interval_ns = float(self._shot_interval)
+        pulse_duration_ns = self._get_pulse_duration_ns(circuit)
+        estimated_execution_time_sec = (
+            self._estimate_execution_time_sec(pulse_duration_ns, shots)
+            if pulse_duration_ns is not None
+            else None
+        )
+        logger.info(
+            f"Executing quantum circuit: shots={shots} "
+            f"pulse_duration_ns={_fmt(pulse_duration_ns, '.3f')} "
+            f"shot_interval_ns={shot_interval_ns:.3f} "
+            f"estimated_execution_time_sec={_fmt(estimated_execution_time_sec, '.6f')}",
+            extra={
+                "shots": shots,
+                "pulse_duration_ns": pulse_duration_ns,
+                "shot_interval_ns": shot_interval_ns,
+                "estimated_execution_time_sec": estimated_execution_time_sec,
+            },
+        )
+        start_time = time.perf_counter()
+        counts = self._experiment.measure(
             circuit,
             mode="single",
             n_shots=shots,
             shot_interval=self._shot_interval,
             reset_awg_and_capunits=True,
         ).get_counts(targets=self.classical_registers)
+        elapsed_time_sec = time.perf_counter() - start_time
+        overhead_time_sec = (
+            elapsed_time_sec - estimated_execution_time_sec
+            if estimated_execution_time_sec is not None
+            else None
+        )
+        logger.info(
+            f"Executed quantum circuit: elapsed_time_sec={elapsed_time_sec:.6f} "
+            f"estimated_execution_time_sec={_fmt(estimated_execution_time_sec, '.6f')} "
+            f"overhead_time_sec={_fmt(overhead_time_sec, '.6f')} "
+            f"shots={shots} "
+            f"pulse_duration_ns={_fmt(pulse_duration_ns, '.3f')} "
+            f"shot_interval_ns={shot_interval_ns:.3f}",
+            extra={
+                "elapsed_time_sec": elapsed_time_sec,
+                "estimated_execution_time_sec": estimated_execution_time_sec,
+                "overhead_time_sec": overhead_time_sec,
+                "shots": shots,
+                "pulse_duration_ns": pulse_duration_ns,
+                "shot_interval_ns": shot_interval_ns,
+            },
+        )
+        return counts
 
     def execute(self, program: str, shots: int = 1024) -> tuple[dict, str]:
         """Execute the compiled circuit for a specified number of shots.
         The compiled_circuit is produced by the PulseSchedule class.
         """
         if self.is_active() and self._execute_readout_calibration:
+            start_time = time.perf_counter()
             with tracer.start_as_current_span("device_gateway.connect"):
                 self._experiment.connect()
-            logger.info("Qubex experiment connect successfully")
+            elapsed_time_sec = time.perf_counter() - start_time
+            logger.info(
+                "Qubex experiment connect successfully: "
+                f"elapsed_time_sec={elapsed_time_sec:.3f}",
+                extra={"elapsed_time_sec": elapsed_time_sec},
+            )
             logger.info("Performing readout calibration")
+            start_time = time.perf_counter()
             with tracer.start_as_current_span("device_gateway._readout_calibration"):
                 self._readout_calibration()
+            elapsed_time_sec = time.perf_counter() - start_time
+            logger.info(
+                f"Readout calibration completed: elapsed_time_sec={elapsed_time_sec:.3f}",
+                extra={"elapsed_time_sec": elapsed_time_sec},
+            )
             self._execute_readout_calibration = False
         qc = loads(program)
+        num_qubits = qc.num_qubits
+        num_clbits = qc.num_clbits
+        depth = qc.depth()
         with tracer.start_as_current_span("device_gateway.compile") as span:
             if span.is_recording():
-                span.set_attribute("device_gateway.circuit.num_qubits", qc.num_qubits)
-                span.set_attribute("device_gateway.circuit.num_clbits", qc.num_clbits)
-                span.set_attribute("device_gateway.circuit.depth", qc.depth())
+                span.set_attribute("device_gateway.circuit.num_qubits", num_qubits)
+                span.set_attribute("device_gateway.circuit.num_clbits", num_clbits)
+                span.set_attribute("device_gateway.circuit.depth", depth)
+            start_time = time.perf_counter()
             compiled_circuit = self._compiler.compile(qc)
+            elapsed_time_sec = time.perf_counter() - start_time
+            pulse_duration_ns = self._get_pulse_duration_ns(compiled_circuit)
+            if span.is_recording() and pulse_duration_ns is not None:
+                span.set_attribute(
+                    "device_gateway.pulse_duration_ns", pulse_duration_ns
+                )
+        logger.info(
+            f"Compiled quantum circuit: elapsed_time_sec={elapsed_time_sec:.3f} "
+            f"num_qubits={num_qubits} num_clbits={num_clbits} depth={depth} "
+            f"pulse_duration_ns={_fmt(pulse_duration_ns, '.3f')}",
+            extra={
+                "elapsed_time_sec": elapsed_time_sec,
+                "num_qubits": num_qubits,
+                "num_clbits": num_clbits,
+                "depth": depth,
+                "pulse_duration_ns": pulse_duration_ns,
+            },
+        )
         with tracer.start_as_current_span("device_gateway._execute") as span:
             if span.is_recording():
                 span.set_attribute("device_gateway.shots", shots)
+                span.set_attribute(
+                    "device_gateway.shot_interval_ns", float(self._shot_interval)
+                )
+                if pulse_duration_ns is not None:
+                    span.set_attribute(
+                        "device_gateway.pulse_duration_ns", pulse_duration_ns
+                    )
+                    span.set_attribute(
+                        "device_gateway.estimated_execution_time_sec",
+                        self._estimate_execution_time_sec(pulse_duration_ns, shots),
+                    )
             counts = self._execute(compiled_circuit, shots=shots)
         counts = {k: v for k, v in counts.items() if v != 0}
         logger.info(f"counts={counts}")

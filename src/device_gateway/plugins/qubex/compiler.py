@@ -111,7 +111,7 @@ class QubexCompiler:
         if duration <= 0:
             logger.error(f"Invalid duration: {duration}")
             raise ValueError(f"Invalid duration: {duration}")
-        logger.debug(f"Applying delay for {duration} seconds")
+        logger.debug(f"Applying delay for {duration} ns")
         with PulseSchedule() as ps:
             ps.add(target, Blank(duration))
         return ps
