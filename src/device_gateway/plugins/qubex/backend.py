@@ -24,6 +24,17 @@ def _fmt(value: float | None, spec: str) -> str:
     return "None" if value is None else format(value, spec)
 
 
+def _as_finite_float(value: object) -> float | None:
+    """Return value as float if it is a finite real number (not bool), else None."""
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return float(value)
+    return None
+
+
 class QubexBackend(BaseBackend):
     def __init__(self, device_type: str, config: dict, plugin_config: dict):
         super().__init__(device_type, config, plugin_config)
@@ -56,37 +67,68 @@ class QubexBackend(BaseBackend):
         self._compiler = QubexCompiler(self)
         # NOTE: never log quelware_client_token here.
         num_qubits = len(self.physical_ids)
+        readout_duration_ns = self._get_readout_duration_ns()
         logger.info(
             f"Qubex backend configured: chip_id={chip_id} "
             f"configuration_mode={configuration_mode} "
-            f"shot_interval_ns={shot_interval} num_qubits={num_qubits}",
+            f"shot_interval_ns={shot_interval} num_qubits={num_qubits} "
+            f"readout_duration_ns={_fmt(readout_duration_ns, '.3f')}",
             extra={
                 "chip_id": chip_id,
                 "configuration_mode": configuration_mode,
                 "shot_interval_ns": shot_interval,
                 "num_qubits": num_qubits,
+                "readout_duration_ns": readout_duration_ns,
             },
         )
 
     def _get_pulse_duration_ns(self, circuit: PulseSchedule) -> float | None:
         """Return the pulse schedule duration in ns, or None if unavailable."""
-        duration = getattr(circuit, "duration", None)
-        if (
-            isinstance(duration, (int, float))
-            and not isinstance(duration, bool)
-            and math.isfinite(duration)
-        ):
-            return float(duration)
-        return None
+        return _as_finite_float(getattr(circuit, "duration", None))
+
+    def _get_readout_duration_ns(self) -> float | None:
+        """Return the total readout duration in ns, or None if unavailable.
+
+        The compiled PulseSchedule contains gates only; Experiment.measure()
+        appends the readout pulse, which occupies
+        ``pre_margin + duration + post_margin`` (resolved by Experiment from
+        measurement_defaults.yaml).
+        """
+        values = [
+            _as_finite_float(getattr(self._experiment, name, None))
+            for name in (
+                "readout_pre_margin",
+                "readout_duration",
+                "readout_post_margin",
+            )
+        ]
+        total = 0.0
+        for value in values:
+            if value is None or value < 0:
+                return None
+            total += value
+        return total
 
     def _estimate_execution_time_sec(
-        self, pulse_duration_ns: float, shots: int
+        self,
+        pulse_duration_ns: float,
+        shots: int,
+        readout_duration_ns: float | None = None,
     ) -> float:
         """Estimate the on-device execution time in seconds.
 
-        Each shot takes the pulse duration plus the configured shot interval.
+        Each shot takes the pulse duration, the readout duration (if known),
+        and the configured shot interval.
         """
-        return (pulse_duration_ns + float(self._shot_interval)) * shots * 1e-9
+        return (
+            (
+                pulse_duration_ns
+                + (readout_duration_ns or 0.0)
+                + float(self._shot_interval)
+            )
+            * shots
+            * 1e-9
+        )
 
     @property
     def physical_map(self):
@@ -170,19 +212,24 @@ class QubexBackend(BaseBackend):
         """
         shot_interval_ns = float(self._shot_interval)
         pulse_duration_ns = self._get_pulse_duration_ns(circuit)
+        readout_duration_ns = self._get_readout_duration_ns()
         estimated_execution_time_sec = (
-            self._estimate_execution_time_sec(pulse_duration_ns, shots)
+            self._estimate_execution_time_sec(
+                pulse_duration_ns, shots, readout_duration_ns=readout_duration_ns
+            )
             if pulse_duration_ns is not None
             else None
         )
         logger.info(
             f"Executing quantum circuit: shots={shots} "
             f"pulse_duration_ns={_fmt(pulse_duration_ns, '.3f')} "
+            f"readout_duration_ns={_fmt(readout_duration_ns, '.3f')} "
             f"shot_interval_ns={shot_interval_ns:.3f} "
             f"estimated_execution_time_sec={_fmt(estimated_execution_time_sec, '.6f')}",
             extra={
                 "shots": shots,
                 "pulse_duration_ns": pulse_duration_ns,
+                "readout_duration_ns": readout_duration_ns,
                 "shot_interval_ns": shot_interval_ns,
                 "estimated_execution_time_sec": estimated_execution_time_sec,
             },
@@ -207,6 +254,7 @@ class QubexBackend(BaseBackend):
             f"overhead_time_sec={_fmt(overhead_time_sec, '.6f')} "
             f"shots={shots} "
             f"pulse_duration_ns={_fmt(pulse_duration_ns, '.3f')} "
+            f"readout_duration_ns={_fmt(readout_duration_ns, '.3f')} "
             f"shot_interval_ns={shot_interval_ns:.3f}",
             extra={
                 "elapsed_time_sec": elapsed_time_sec,
@@ -214,6 +262,7 @@ class QubexBackend(BaseBackend):
                 "overhead_time_sec": overhead_time_sec,
                 "shots": shots,
                 "pulse_duration_ns": pulse_duration_ns,
+                "readout_duration_ns": readout_duration_ns,
                 "shot_interval_ns": shot_interval_ns,
             },
         )
@@ -272,19 +321,28 @@ class QubexBackend(BaseBackend):
                 "pulse_duration_ns": pulse_duration_ns,
             },
         )
+        readout_duration_ns = self._get_readout_duration_ns()
         with tracer.start_as_current_span("device_gateway._execute") as span:
             if span.is_recording():
                 span.set_attribute("device_gateway.shots", shots)
                 span.set_attribute(
                     "device_gateway.shot_interval_ns", float(self._shot_interval)
                 )
+                if readout_duration_ns is not None:
+                    span.set_attribute(
+                        "device_gateway.readout_duration_ns", readout_duration_ns
+                    )
                 if pulse_duration_ns is not None:
                     span.set_attribute(
                         "device_gateway.pulse_duration_ns", pulse_duration_ns
                     )
                     span.set_attribute(
                         "device_gateway.estimated_execution_time_sec",
-                        self._estimate_execution_time_sec(pulse_duration_ns, shots),
+                        self._estimate_execution_time_sec(
+                            pulse_duration_ns,
+                            shots,
+                            readout_duration_ns=readout_duration_ns,
+                        ),
                     )
             counts = self._execute(compiled_circuit, shots=shots)
         counts = {k: v for k, v in counts.items() if v != 0}
