@@ -161,6 +161,23 @@ def make_plugin_config():
     }
 
 
+READOUT_PRE_MARGIN = 32.0
+READOUT_DURATION = 384.0
+READOUT_POST_MARGIN = 128.0
+READOUT_TOTAL = READOUT_PRE_MARGIN + READOUT_DURATION + READOUT_POST_MARGIN
+
+
+def set_readout(
+    experiment,
+    pre_margin: object = READOUT_PRE_MARGIN,
+    duration: object = READOUT_DURATION,
+    post_margin: object = READOUT_POST_MARGIN,
+) -> None:
+    experiment.readout_pre_margin = pre_margin
+    experiment.readout_duration = duration
+    experiment.readout_post_margin = post_margin
+
+
 def find_record(caplog, prefix):
     matches = [
         r
@@ -241,6 +258,78 @@ class TestQubexBackendInitLogging:
             assert TOKEN not in r.getMessage()
             assert TOKEN not in repr(r.__dict__)
 
+    def test_logs_readout_duration(self, QubexBackend, experiment, caplog):
+        set_readout(experiment)
+
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            QubexBackend("QPU", {}, make_plugin_config())
+
+        record = find_record(caplog, "Qubex backend configured")
+        assert "readout_duration_ns=544.000" in record.getMessage()
+        assert record.readout_duration_ns == READOUT_TOTAL
+
+    def test_logs_none_readout_duration_when_unavailable(
+        self, QubexBackend, experiment, caplog
+    ):
+        # Experiment is a MagicMock, so readout attributes are non-numeric.
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            QubexBackend("QPU", {}, make_plugin_config())
+
+        record = find_record(caplog, "Qubex backend configured")
+        assert "readout_duration_ns=None" in record.getMessage()
+        assert record.readout_duration_ns is None
+
+
+class TestReadoutDuration:
+    def test_sums_margins_and_duration(self, backend, experiment):
+        set_readout(experiment)
+
+        result = backend._get_readout_duration_ns()
+
+        assert result == 544.0
+        assert isinstance(result, float)
+
+    def test_accepts_ints(self, backend, experiment):
+        set_readout(experiment, 32, 384, 128)
+
+        result = backend._get_readout_duration_ns()
+
+        assert result == 544.0
+        assert isinstance(result, float)
+
+    def test_accepts_zero_margins(self, backend, experiment):
+        set_readout(experiment, 0.0, 384.0, 0)
+
+        assert backend._get_readout_duration_ns() == 384.0
+
+    @pytest.mark.parametrize(
+        "name", ["readout_pre_margin", "readout_duration", "readout_post_margin"]
+    )
+    def test_missing_attribute_returns_none(self, backend, experiment, name):
+        set_readout(experiment)
+        delattr(experiment, name)
+
+        assert backend._get_readout_duration_ns() is None
+
+    def test_experiment_without_attributes_returns_none(self, backend):
+        backend._experiment = object()
+
+        assert backend._get_readout_duration_ns() is None
+
+    def test_magicmock_attributes_return_none(self, backend):
+        # The default experiment mock exposes MagicMock attributes.
+        assert backend._get_readout_duration_ns() is None
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [True, False, math.nan, math.inf, -math.inf, -1.0, -1, "384", None],
+    )
+    @pytest.mark.parametrize("name", ["pre_margin", "duration", "post_margin"])
+    def test_any_invalid_value_returns_none(self, backend, experiment, name, invalid):
+        set_readout(experiment, **{name: invalid})
+
+        assert backend._get_readout_duration_ns() is None
+
 
 class TestExecutionTimeHelpers:
     def test_estimate_execution_time_sec(self, QubexBackend, experiment):
@@ -249,6 +338,30 @@ class TestExecutionTimeHelpers:
         backend = QubexBackend("QPU", {}, config)
 
         result = backend._estimate_execution_time_sec(1000.0, 1024)
+
+        assert result == pytest.approx((1000.0 + 307200.0) * 1024 * 1e-9)
+
+    def test_estimate_execution_time_sec_with_readout(self, QubexBackend, experiment):
+        config = make_plugin_config()
+        config["shot_interval"] = 307200
+        backend = QubexBackend("QPU", {}, config)
+
+        result = backend._estimate_execution_time_sec(
+            1000.0, 1024, readout_duration_ns=544.0
+        )
+
+        assert result == pytest.approx((1000.0 + 544.0 + 307200.0) * 1024 * 1e-9)
+
+    def test_estimate_execution_time_sec_with_none_readout(
+        self, QubexBackend, experiment
+    ):
+        config = make_plugin_config()
+        config["shot_interval"] = 307200
+        backend = QubexBackend("QPU", {}, config)
+
+        result = backend._estimate_execution_time_sec(
+            1000.0, 1024, readout_duration_ns=None
+        )
 
         assert result == pytest.approx((1000.0 + 307200.0) * 1024 * 1e-9)
 
@@ -322,6 +435,58 @@ class TestExecuteLogging:
         assert finish.shots == shots
         assert finish.pulse_duration_ns == 1000.0
         assert finish.shot_interval_ns == float(SHOT_INTERVAL)
+        # Default experiment mock exposes no numeric readout settings.
+        assert "readout_duration_ns=None" in start.getMessage()
+        assert "readout_duration_ns=None" in finish.getMessage()
+        assert start.readout_duration_ns is None
+        assert finish.readout_duration_ns is None
+
+    def test_logs_readout_duration_and_includes_it_in_estimate(
+        self, backend, experiment, caplog
+    ):
+        set_readout(experiment)
+        experiment.measure.return_value.get_counts.return_value = {"0": 10}
+        schedule = MagicMock()
+        schedule.duration = 1000.0
+        shots = 10
+        expected_estimate = (1000.0 + READOUT_TOTAL + SHOT_INTERVAL) * shots * 1e-9
+
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            backend._execute(schedule, shots=shots)
+
+        start = find_record(caplog, "Executing quantum circuit")
+        message = start.getMessage()
+        assert "readout_duration_ns=544.000" in message
+        assert f"estimated_execution_time_sec={expected_estimate:.6f}" in message
+        assert start.readout_duration_ns == READOUT_TOTAL
+        assert start.estimated_execution_time_sec == pytest.approx(expected_estimate)
+
+        finish = find_record(caplog, "Executed quantum circuit")
+        message = finish.getMessage()
+        assert "readout_duration_ns=544.000" in message
+        assert f"estimated_execution_time_sec={expected_estimate:.6f}" in message
+        assert finish.readout_duration_ns == READOUT_TOTAL
+        assert finish.estimated_execution_time_sec == pytest.approx(expected_estimate)
+        assert finish.overhead_time_sec == pytest.approx(
+            finish.elapsed_time_sec - expected_estimate
+        )
+
+    def test_logs_readout_without_numeric_pulse_duration(
+        self, backend, experiment, caplog
+    ):
+        set_readout(experiment)
+        experiment.measure.return_value.get_counts.return_value = {"0": 1}
+
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            backend._execute(MagicMock(), shots=1)
+
+        start = find_record(caplog, "Executing quantum circuit")
+        assert "readout_duration_ns=544.000" in start.getMessage()
+        assert start.readout_duration_ns == READOUT_TOTAL
+        assert start.estimated_execution_time_sec is None
+        finish = find_record(caplog, "Executed quantum circuit")
+        assert finish.readout_duration_ns == READOUT_TOTAL
+        assert finish.overhead_time_sec is None
 
     def test_handles_schedule_without_numeric_duration(
         self, backend, experiment, caplog
@@ -423,6 +588,54 @@ class TestExecuteObservability:
         assert execute_attrs[
             "device_gateway.estimated_execution_time_sec"
         ] == pytest.approx((1000.0 + SHOT_INTERVAL) * shots * 1e-9)
+        assert "device_gateway.readout_duration_ns" not in execute_attrs
+
+    def test_sets_readout_duration_span_attribute(
+        self,
+        QubexBackend,
+        backend,
+        experiment,
+        exporter,
+        mocker,
+    ):
+        mocker.patch.object(QubexBackend, "is_active", return_value=False)
+        set_readout(experiment)
+        schedule = MagicMock()
+        schedule.duration = 1000.0
+        mocker.patch.object(backend._compiler, "compile", return_value=schedule)
+        experiment.measure.return_value.get_counts.return_value = {"0": 3}
+        shots = 100
+
+        backend.execute(PROGRAM, shots=shots)
+
+        spans = {span.name: span for span in exporter.get_finished_spans()}
+        execute_attrs = spans["device_gateway._execute"].attributes
+        assert execute_attrs["device_gateway.readout_duration_ns"] == READOUT_TOTAL
+        assert execute_attrs["device_gateway.pulse_duration_ns"] == 1000.0
+        assert execute_attrs[
+            "device_gateway.estimated_execution_time_sec"
+        ] == pytest.approx((1000.0 + READOUT_TOTAL + SHOT_INTERVAL) * shots * 1e-9)
+
+    def test_sets_readout_attribute_without_numeric_pulse_duration(
+        self,
+        QubexBackend,
+        backend,
+        experiment,
+        exporter,
+        mocker,
+    ):
+        mocker.patch.object(QubexBackend, "is_active", return_value=False)
+        set_readout(experiment)
+        mocker.patch.object(backend._compiler, "compile", return_value=MagicMock())
+        experiment.measure.return_value.get_counts.return_value = {"0": 1}
+
+        backend.execute(PROGRAM, shots=1)
+
+        spans = {span.name: span for span in exporter.get_finished_spans()}
+        execute_attrs = spans["device_gateway._execute"].attributes
+        assert execute_attrs["device_gateway.readout_duration_ns"] == READOUT_TOTAL
+        assert "device_gateway.pulse_duration_ns" not in execute_attrs
+        assert "device_gateway.estimated_execution_time_sec" not in execute_attrs
 
     def test_omits_pulse_attributes_without_numeric_duration(
         self,
@@ -448,3 +661,4 @@ class TestExecuteObservability:
         assert execute_attrs["device_gateway.shot_interval_ns"] == float(SHOT_INTERVAL)
         assert "device_gateway.pulse_duration_ns" not in execute_attrs
         assert "device_gateway.estimated_execution_time_sec" not in execute_attrs
+        assert "device_gateway.readout_duration_ns" not in execute_attrs
