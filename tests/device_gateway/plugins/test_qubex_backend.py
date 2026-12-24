@@ -341,29 +341,20 @@ class TestExecutionTimeHelpers:
 
         assert result == pytest.approx((1000.0 + 307200.0) * 1024 * 1e-9)
 
-    def test_estimate_execution_time_sec_with_readout(self, QubexBackend, experiment):
-        config = make_plugin_config()
-        config["shot_interval"] = 307200
-        backend = QubexBackend("QPU", {}, config)
-
-        result = backend._estimate_execution_time_sec(
-            1000.0, 1024, readout_duration_ns=544.0
-        )
-
-        assert result == pytest.approx((1000.0 + 544.0 + 307200.0) * 1024 * 1e-9)
-
-    def test_estimate_execution_time_sec_with_none_readout(
+    def test_estimate_execution_time_sec_does_not_add_readout(
         self, QubexBackend, experiment
     ):
+        # pulse_duration_ns already includes readout; it must not be re-added.
+        set_readout(experiment)
         config = make_plugin_config()
         config["shot_interval"] = 307200
         backend = QubexBackend("QPU", {}, config)
 
-        result = backend._estimate_execution_time_sec(
-            1000.0, 1024, readout_duration_ns=None
-        )
+        result = backend._estimate_execution_time_sec(1000.0 + READOUT_TOTAL, 1024)
 
-        assert result == pytest.approx((1000.0 + 307200.0) * 1024 * 1e-9)
+        assert result == pytest.approx(
+            (1000.0 + READOUT_TOTAL + 307200.0) * 1024 * 1e-9
+        )
 
     @pytest.mark.parametrize(
         ("duration", "expected"),
@@ -387,10 +378,46 @@ class TestExecutionTimeHelpers:
         if expected is not None:
             assert isinstance(result, float)
 
+    @pytest.mark.parametrize(
+        ("duration", "expected"),
+        [
+            (1234.5, 1234.5 + READOUT_TOTAL),
+            (2000, 2000.0 + READOUT_TOTAL),
+            (0, READOUT_TOTAL),
+            (True, None),
+            (math.nan, None),
+            (math.inf, None),
+        ],
+    )
+    def test_get_pulse_duration_ns_includes_readout(
+        self, backend, experiment, duration, expected
+    ):
+        set_readout(experiment)
+        schedule = MagicMock()
+        schedule.duration = duration
+
+        result = backend._get_pulse_duration_ns(schedule)
+
+        assert result == expected
+        if expected is not None:
+            assert isinstance(result, float)
+
     def test_get_pulse_duration_ns_non_numeric(self, backend):
         assert backend._get_pulse_duration_ns(MagicMock()) is None
 
     def test_get_pulse_duration_ns_missing_attribute(self, backend):
+        assert backend._get_pulse_duration_ns(object()) is None  # type: ignore[arg-type]
+
+    def test_get_pulse_duration_ns_non_numeric_with_readout(self, backend, experiment):
+        set_readout(experiment)
+
+        assert backend._get_pulse_duration_ns(MagicMock()) is None
+
+    def test_get_pulse_duration_ns_missing_attribute_with_readout(
+        self, backend, experiment
+    ):
+        set_readout(experiment)
+
         assert backend._get_pulse_duration_ns(object()) is None  # type: ignore[arg-type]
 
 
@@ -435,45 +462,45 @@ class TestExecuteLogging:
         assert finish.shots == shots
         assert finish.pulse_duration_ns == 1000.0
         assert finish.shot_interval_ns == float(SHOT_INTERVAL)
-        # Default experiment mock exposes no numeric readout settings.
-        assert "readout_duration_ns=None" in start.getMessage()
-        assert "readout_duration_ns=None" in finish.getMessage()
-        assert start.readout_duration_ns is None
-        assert finish.readout_duration_ns is None
+        # readout_duration_ns is folded into pulse_duration_ns, not logged.
+        for record in (start, finish):
+            assert "readout_duration_ns" not in record.getMessage()
+            assert not hasattr(record, "readout_duration_ns")
 
-    def test_logs_readout_duration_and_includes_it_in_estimate(
-        self, backend, experiment, caplog
-    ):
+    def test_pulse_duration_includes_readout(self, backend, experiment, caplog):
         set_readout(experiment)
         experiment.measure.return_value.get_counts.return_value = {"0": 10}
         schedule = MagicMock()
         schedule.duration = 1000.0
         shots = 10
-        expected_estimate = (1000.0 + READOUT_TOTAL + SHOT_INTERVAL) * shots * 1e-9
+        expected_pulse = 1000.0 + READOUT_TOTAL
+        expected_estimate = (expected_pulse + SHOT_INTERVAL) * shots * 1e-9
 
         with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
             backend._execute(schedule, shots=shots)
 
         start = find_record(caplog, "Executing quantum circuit")
         message = start.getMessage()
-        assert "readout_duration_ns=544.000" in message
+        assert f"pulse_duration_ns={expected_pulse:.3f}" in message
         assert f"estimated_execution_time_sec={expected_estimate:.6f}" in message
-        assert start.readout_duration_ns == READOUT_TOTAL
+        assert start.pulse_duration_ns == expected_pulse
         assert start.estimated_execution_time_sec == pytest.approx(expected_estimate)
 
         finish = find_record(caplog, "Executed quantum circuit")
         message = finish.getMessage()
-        assert "readout_duration_ns=544.000" in message
+        assert f"pulse_duration_ns={expected_pulse:.3f}" in message
         assert f"estimated_execution_time_sec={expected_estimate:.6f}" in message
-        assert finish.readout_duration_ns == READOUT_TOTAL
+        assert finish.pulse_duration_ns == expected_pulse
         assert finish.estimated_execution_time_sec == pytest.approx(expected_estimate)
         assert finish.overhead_time_sec == pytest.approx(
             finish.elapsed_time_sec - expected_estimate
         )
 
-    def test_logs_readout_without_numeric_pulse_duration(
-        self, backend, experiment, caplog
-    ):
+        for record in (start, finish):
+            assert "readout_duration_ns" not in record.getMessage()
+            assert not hasattr(record, "readout_duration_ns")
+
+    def test_readout_without_numeric_pulse_duration(self, backend, experiment, caplog):
         set_readout(experiment)
         experiment.measure.return_value.get_counts.return_value = {"0": 1}
 
@@ -481,12 +508,15 @@ class TestExecuteLogging:
             backend._execute(MagicMock(), shots=1)
 
         start = find_record(caplog, "Executing quantum circuit")
-        assert "readout_duration_ns=544.000" in start.getMessage()
-        assert start.readout_duration_ns == READOUT_TOTAL
+        assert "pulse_duration_ns=None" in start.getMessage()
+        assert start.pulse_duration_ns is None
         assert start.estimated_execution_time_sec is None
         finish = find_record(caplog, "Executed quantum circuit")
-        assert finish.readout_duration_ns == READOUT_TOTAL
+        assert finish.pulse_duration_ns is None
         assert finish.overhead_time_sec is None
+        for record in (start, finish):
+            assert "readout_duration_ns" not in record.getMessage()
+            assert not hasattr(record, "readout_duration_ns")
 
     def test_handles_schedule_without_numeric_duration(
         self, backend, experiment, caplog
@@ -590,12 +620,13 @@ class TestExecuteObservability:
         ] == pytest.approx((1000.0 + SHOT_INTERVAL) * shots * 1e-9)
         assert "device_gateway.readout_duration_ns" not in execute_attrs
 
-    def test_sets_readout_duration_span_attribute(
+    def test_span_pulse_duration_includes_readout(
         self,
         QubexBackend,
         backend,
         experiment,
         exporter,
+        caplog,
         mocker,
     ):
         mocker.patch.object(QubexBackend, "is_active", return_value=False)
@@ -605,18 +636,27 @@ class TestExecuteObservability:
         mocker.patch.object(backend._compiler, "compile", return_value=schedule)
         experiment.measure.return_value.get_counts.return_value = {"0": 3}
         shots = 100
+        expected_pulse = 1000.0 + READOUT_TOTAL
 
-        backend.execute(PROGRAM, shots=shots)
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            backend.execute(PROGRAM, shots=shots)
+
+        compile_record = find_record(caplog, "Compiled quantum circuit")
+        assert f"pulse_duration_ns={expected_pulse:.3f}" in compile_record.getMessage()
+        assert compile_record.pulse_duration_ns == expected_pulse
 
         spans = {span.name: span for span in exporter.get_finished_spans()}
+        compile_attrs = spans["device_gateway.compile"].attributes
+        assert compile_attrs["device_gateway.pulse_duration_ns"] == expected_pulse
         execute_attrs = spans["device_gateway._execute"].attributes
-        assert execute_attrs["device_gateway.readout_duration_ns"] == READOUT_TOTAL
-        assert execute_attrs["device_gateway.pulse_duration_ns"] == 1000.0
+        assert execute_attrs["device_gateway.pulse_duration_ns"] == expected_pulse
+        # Readout must be counted exactly once in the estimate.
         assert execute_attrs[
             "device_gateway.estimated_execution_time_sec"
-        ] == pytest.approx((1000.0 + READOUT_TOTAL + SHOT_INTERVAL) * shots * 1e-9)
+        ] == pytest.approx((expected_pulse + SHOT_INTERVAL) * shots * 1e-9)
+        assert "device_gateway.readout_duration_ns" not in execute_attrs
 
-    def test_sets_readout_attribute_without_numeric_pulse_duration(
+    def test_readout_without_numeric_pulse_duration_omits_attributes(
         self,
         QubexBackend,
         backend,
@@ -633,7 +673,7 @@ class TestExecuteObservability:
 
         spans = {span.name: span for span in exporter.get_finished_spans()}
         execute_attrs = spans["device_gateway._execute"].attributes
-        assert execute_attrs["device_gateway.readout_duration_ns"] == READOUT_TOTAL
+        assert "device_gateway.readout_duration_ns" not in execute_attrs
         assert "device_gateway.pulse_duration_ns" not in execute_attrs
         assert "device_gateway.estimated_execution_time_sec" not in execute_attrs
 
